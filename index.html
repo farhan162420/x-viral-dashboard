@@ -1,1 +1,29 @@
-
+<!doctype html>
+<html lang="en" class="bg-zinc-950 text-zinc-100">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>Viral X Videos</title>
+  <script src="https://cdn.tailwindcss.com"></script>
+  <script>tailwind.config = { theme: { extend: { fontFamily: { sans: ['Inter', 'ui-sans-serif', 'system-ui'] } } } }</script>
+</head>
+<body class="min-h-screen bg-zinc-950">
+  <header class="sticky top-0 z-20 border-b border-zinc-800/80 bg-zinc-950/90 px-4 py-5 backdrop-blur md:px-8">
+    <div class="mx-auto flex max-w-7xl flex-col gap-4 md:flex-row md:items-center md:justify-between">
+      <div><div class="flex items-center gap-3"><span class="h-3 w-3 animate-pulse rounded-full bg-emerald-400 shadow-[0_0_14px_#34d399]"></span><h1 class="text-xl font-bold tracking-tight">Viral X Videos</h1></div><p class="mt-1 text-sm text-zinc-500">The internet’s best clips, collected in one feed.</p></div>
+      <nav id="tabs" class="flex flex-wrap gap-2" aria-label="Categories"></nav>
+    </div>
+  </header>
+  <main class="mx-auto max-w-7xl px-4 py-8 md:px-8"><div id="status" class="mb-5 text-sm text-zinc-500">Loading videos…</div><section id="grid" class="grid grid-cols-1 gap-5 md:grid-cols-2 lg:grid-cols-3"></section></main>
+  <template id="card-template"><article class="overflow-hidden rounded-2xl border border-zinc-800 bg-zinc-900/80 shadow-xl shadow-black/10"><video class="aspect-video w-full bg-black object-cover" controls preload="metadata"></video><div class="p-4"><div class="mb-2 flex items-center justify-between gap-3"><span class="handle font-semibold text-zinc-200"></span><span class="category rounded-full bg-indigo-500/15 px-2.5 py-1 text-xs font-medium text-indigo-300"></span></div><p class="caption min-h-12 text-sm leading-6 text-zinc-400"></p><div class="mt-4 flex gap-4 text-sm"><a class="download font-medium text-emerald-400 hover:text-emerald-300" target="_blank" rel="noopener">Download MP4</a><a class="tweet font-medium text-zinc-300 hover:text-white" target="_blank" rel="noopener">View on X ↗</a></div></div></article></template>
+  <script>
+    const categories = ['All', 'Animals', 'Human', 'Tech', 'Nature']; let active = 'All'; let known = new Set();
+    const tabs = document.querySelector('#tabs'), grid = document.querySelector('#grid'), status = document.querySelector('#status');
+    categories.forEach(category => { const button = document.createElement('button'); button.textContent = category; button.dataset.category = category; button.className = 'rounded-full px-3 py-1.5 text-sm transition'; button.onclick = () => { active = category; renderTabs(); load(true); }; tabs.append(button); });
+    function renderTabs() { tabs.querySelectorAll('button').forEach(b => b.className = `rounded-full px-3 py-1.5 text-sm transition ${b.dataset.category === active ? 'bg-white text-zinc-950' : 'text-zinc-400 hover:bg-zinc-800 hover:text-white'}`); }
+    function addCard(item) { if (known.has(item.id)) return; known.add(item.id); const card = document.querySelector('#card-template').content.cloneNode(true); card.querySelector('video').src = item.mp4_url; card.querySelector('.handle').textContent = '@' + item.handle.replace(/^@/, ''); card.querySelector('.category').textContent = item.category; card.querySelector('.caption').textContent = item.text || 'No caption'; card.querySelector('.download').href = item.mp4_url; card.querySelector('.tweet').href = item.tweet_url || '#'; grid.append(card); }
+    async function load(reset = false) { try { const response = await fetch(`/api/videos?category=${encodeURIComponent(active)}`); if (!response.ok) throw new Error('Request failed'); const items = await response.json(); if (reset) { grid.replaceChildren(); known = new Set(); } items.forEach(addCard); status.textContent = `${items.length} video${items.length === 1 ? '' : 's'} · Updated ${new Date().toLocaleTimeString()}`; } catch (error) { status.textContent = 'Could not load videos right now.'; } }
+    renderTabs(); load(true); setInterval(() => load(false), 60000);
+  </script>
+</body>
+</html>
