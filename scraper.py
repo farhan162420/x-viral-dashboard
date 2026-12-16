@@ -1,205 +1,204 @@
-"""Fetch high-engagement native X videos through Apify's Twitter scraper."""
-
-from __future__ import annotations
-
-import asyncio
-import html
 import json
-import logging
+import math
 import os
-import re
 from datetime import datetime, timezone
-from email.utils import parsedate_to_datetime
 from pathlib import Path
 from typing import Any
 
 import httpx
 
-logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
-logger = logging.getLogger("viral-x-scraper")
-
-BASE_DIR = Path(__file__).resolve().parent
-DATA_DIR = BASE_DIR / "data"
-OUTPUT_FILE = DATA_DIR / "videos.json"
-APIFY_ENDPOINT = "https://api.apify.com/v2/acts/{actor_id}/run-sync-get-dataset-items"
-CATEGORY_HANDLES = {
-    "Animals": ["buitengebieden", "AMAZlNGNATURE"],
-    "Human": ["GoodNewsMovement", "HumansNoContext"],
-    "Tech": ["Rainmaker1973", "engineers_feed"],
-    "Nature": ["natureisamazing", "gunsnrosesgirl3"],
-}
-HANDLE_CATEGORIES = {
-    handle.lower(): category
-    for category, handles in CATEGORY_HANDLES.items()
-    for handle in handles
-}
+APIFY_TOKEN = os.getenv("APIFY_TOKEN", "").strip()
 ACTOR_ID = "kaitoeasyapi~twitter-x-data-tweet-scraper-pay-per-result-cheapest"
-SEARCH_TERMS = [
-    "(dog OR cat OR wildlife) filter:native_video min_faves:3000",
-    "(wholesome OR stranger OR reaction) filter:native_video min_faves:3000",
-    "(robot OR AI OR gadget OR engineering) filter:native_video min_faves:2000",
-    "(nature OR storm OR ocean OR aurora) filter:native_video min_faves:3000",
-]
-CATEGORY_TERMS = {
-    "Animals": {"animal", "animals", "cat", "dog", "wildlife", "pet", "bird", "horse"},
-    "Human": {"human", "humans", "people", "person", "wholesome", "impressive", "talent"},
-    "Tech": {"tech", "technology", "robot", "robotics", "ai", "engineering", "software"},
-    "Nature": {"nature", "landscape", "ocean", "earth", "forest", "space", "mountain"},
+APIFY_ENDPOINT = f"https://api.apify.com/v2/acts/{ACTOR_ID}/run-sync-get-dataset-items"
+
+DATA_DIR = Path("data")
+VIDEOS_FILE = DATA_DIR / "videos.json"
+
+CATEGORY_QUERIES: dict[str, list[str]] = {
+    "Animals": [
+        "(dog OR cat OR puppy OR kitten OR wildlife OR bear OR elephant) filter:native_video min_faves:3000 -filter:replies lang:en",
+        "(golden retriever OR husky OR orangutan OR owl OR penguin) filter:native_video min_faves:2000 -filter:replies lang:en",
+    ],
+    "Human Interactions": [
+        "(wholesome OR heartwarming OR kindness OR strangers OR reaction OR reunion) filter:native_video min_faves:3000 -filter:replies lang:en",
+        "(\"faith in humanity\" OR \"made my day\" OR surprise OR crowd) filter:native_video min_faves:2500 -filter:replies lang:en",
+    ],
+    "Tech": [
+        "(AI OR robotics OR robot OR gadget OR engineering OR apple OR tesla OR spacex) filter:native_video min_faves:2000 -filter:replies lang:en",
+        "(humanoid OR drone OR \"3d printed\" OR prototype OR invention) filter:native_video min_faves:1500 -filter:replies lang:en",
+    ],
+    "Nature": [
+        "(nature OR storm OR volcano OR ocean OR aurora OR tornado OR lightning) filter:native_video min_faves:2500 -filter:replies lang:en",
+        "(waterfall OR glacier OR timelapse OR meteor OR wildlife) filter:native_video min_faves:2000 -filter:replies lang:en",
+    ],
 }
-MP4_RE = re.compile(r"https?://[^\s\"'<>]+?\.mp4(?:\?[^\s\"'<>]*)?", re.I)
+
+MAX_ITEMS_PER_CATEGORY = 15
 
 
-def strip_html(value: str) -> str:
-    value = re.sub(r"<br\s*/?>", "\n", value or "", flags=re.I)
-    return re.sub(r"\s+", " ", html.unescape(re.sub(r"<[^>]+>", "", value))).strip()
-
-
-def media_candidates(tweet: dict[str, Any]) -> list[dict[str, Any]]:
-    candidates: list[dict[str, Any]] = []
-    for key in ("mediaDetails", "media", "videos", "extendedEntities", "entities"):
-        value = tweet.get(key)
-        if isinstance(value, dict):
-            value = value.get("media", [])
-        if isinstance(value, list):
-            candidates.extend(media for media in value if isinstance(media, dict))
-    return candidates
-
-
-def highest_bitrate_mp4(tweet: dict[str, Any]) -> str | None:
-    variants: list[tuple[int, str]] = []
-    for media in media_candidates(tweet):
-        video_info = media.get("video_info") or media.get("videoInfo") or {}
-        raw_variants = video_info.get("variants", []) if isinstance(video_info, dict) else []
-        if not raw_variants and isinstance(media.get("variants"), list):
-            raw_variants = media["variants"]
-        for variant in raw_variants:
-            if not isinstance(variant, dict):
-                continue
-            url = str(variant.get("url") or variant.get("src") or "")
-            if not url or not MP4_RE.search(url):
-                continue
-            try:
-                bitrate = int(variant.get("bitrate") or 0)
-            except (TypeError, ValueError):
-                bitrate = 0
-            variants.append((bitrate, url))
-    if variants:
-        return max(variants, key=lambda candidate: candidate[0])[1]
-    for media in media_candidates(tweet):
-        for key in ("videoUrl", "video_url", "url"):
-            url = str(media.get(key) or "")
-            if MP4_RE.search(url):
-                return url
-    for key in ("videoUrl", "video_url", "mp4_url", "mp4Url"):
-        url = str(tweet.get(key) or "")
-        if MP4_RE.search(url):
-            return url
-    return None
-
-
-def tweet_text(tweet: dict[str, Any]) -> str:
-    return strip_html(str(tweet.get("text") or tweet.get("fullText") or tweet.get("full_text") or ""))
-
-
-def classify_category(text: str, fallback: str) -> str:
-    words = set(re.findall(r"[a-z0-9]+", text.lower()))
-    scores = {category: len(words & terms) for category, terms in CATEGORY_TERMS.items()}
-    best = max(scores, key=scores.get)
-    return best if scores[best] else fallback
-
-
-def iso_published(value: Any) -> str:
-    if isinstance(value, (int, float)):
-        return datetime.fromtimestamp(value, tz=timezone.utc).isoformat()
-    raw = str(value or "")
-    if raw:
+def _parse_created_at(raw: str | None) -> datetime:
+    if not raw:
+        return datetime.now(timezone.utc)
+    for fmt in ("%a %b %d %H:%M:%S %z %Y", "%Y-%m-%dT%H:%M:%S.%fZ", "%Y-%m-%dT%H:%M:%SZ"):
         try:
-            return datetime.fromisoformat(raw.replace("Z", "+00:00")).astimezone(timezone.utc).isoformat()
+            dt = datetime.strptime(raw, fmt)
+            return dt if dt.tzinfo else dt.replace(tzinfo=timezone.utc)
         except ValueError:
-            try:
-                return parsedate_to_datetime(raw).astimezone(timezone.utc).isoformat()
-            except (TypeError, ValueError, OverflowError):
-                pass
-    return datetime.now(timezone.utc).isoformat()
+            continue
+    return datetime.now(timezone.utc)
 
 
-def normalize(tweet: dict[str, Any], fetched_category: str) -> dict[str, str] | None:
-    mp4_url = highest_bitrate_mp4(tweet)
-    if not mp4_url:
-        return None
-    tweet_id = str(tweet.get("id") or tweet.get("id_str") or tweet.get("tweetId") or "")
+def _extract_best_mp4(tweet: dict[str, Any]) -> tuple[str | None, str | None]:
+    """Extract highest-bitrate MP4 URL and thumbnail from Apify tweet payloads."""
+    media_lists = [
+        tweet.get("extendedEntities", {}).get("media", []),
+        tweet.get("entities", {}).get("media", []),
+        tweet.get("media", []),
+    ]
+    for media_items in media_lists:
+        if not isinstance(media_items, list):
+            continue
+        for item in media_items:
+            if not isinstance(item, dict):
+                continue
+            video_info = item.get("video_info") or item.get("videoInfo") or {}
+            variants = video_info.get("variants") or []
+            mp4s = [
+                v for v in variants
+                if isinstance(v, dict)
+                and v.get("content_type") == "video/mp4"
+                and v.get("url")
+            ]
+            if mp4s:
+                best = max(mp4s, key=lambda v: v.get("bitrate") or 0)
+                thumb = item.get("media_url_https") or item.get("media_url")
+                return best["url"], thumb
+    return None, None
+
+
+def _compute_velocity(likes: int, retweets: int, views: int, age_hours: float) -> float:
+    weighted_engagement = likes + (retweets * 2.5) + (views * 0.015)
+    # Gravity decay favors fresh viral spikes over stale multi-day posts
+    return round(weighted_engagement / math.pow(max(age_hours, 0.5) + 2.0, 1.35), 2)
+
+
+def _normalize_tweet(tweet: dict[str, Any], category: str) -> dict[str, Any] | None:
+    tweet_id = str(tweet.get("id") or tweet.get("id_str") or "").strip()
     if not tweet_id:
-        match = re.search(r"/status/(\d+)", str(tweet.get("url") or tweet.get("twitterUrl") or ""))
-        tweet_id = match.group(1) if match else mp4_url
+        return None
+
+    video_url, thumbnail = _extract_best_mp4(tweet)
+    if not video_url:
+        return None
+
     author = tweet.get("author") or tweet.get("user") or {}
-    if isinstance(author, dict):
-        handle = author.get("userName") or author.get("username") or author.get("screen_name") or "unknown"
-    else:
-        handle = str(author)
-    text = tweet_text(tweet)
-    category = HANDLE_CATEGORIES.get(str(handle).lower(), classify_category(text, fetched_category))
+    username = author.get("userName") or author.get("screen_name") or "unknown"
+    display_name = author.get("name") or username
+    avatar = author.get("profilePicture") or author.get("profile_image_url_https") or ""
+
+    likes = int(tweet.get("likeCount") or tweet.get("favorite_count") or 0)
+    retweets = int(tweet.get("retweetCount") or tweet.get("retweet_count") or 0)
+    replies = int(tweet.get("replyCount") or tweet.get("reply_count") or 0)
+    views = int(tweet.get("viewCount") or tweet.get("views") or 0)
+
+    created_dt = _parse_created_at(tweet.get("createdAt") or tweet.get("created_at"))
+    age_hours = max((datetime.now(timezone.utc) - created_dt).total_seconds() / 3600.0, 0.1)
+    velocity = _compute_velocity(likes, retweets, views, age_hours)
+
+    tweet_url = tweet.get("url") or f"https://x.com/{username}/status/{tweet_id}"
+
     return {
         "id": tweet_id,
-        "handle": str(handle).removeprefix("@"),
-        "text": text,
-        "mp4_url": mp4_url,
-        "tweet_url": str(tweet.get("url") or tweet.get("twitterUrl") or tweet.get("tweetUrl") or f"https://x.com/i/status/{tweet_id}"),
         "category": category,
-        "published": iso_published(tweet.get("createdAt") or tweet.get("created_at") or tweet.get("date")),
+        "text": (tweet.get("text") or tweet.get("full_text") or "").strip(),
+        "video_url": video_url,
+        "thumbnail": thumbnail,
+        "tweet_url": tweet_url,
+        "author": {
+            "name": display_name,
+            "username": username,
+            "avatar": avatar,
+        },
+        "metrics": {
+            "likes": likes,
+            "retweets": retweets,
+            "replies": replies,
+            "views": views,
+        },
+        "created_at": created_dt.isoformat(),
+        "age_hours": round(age_hours, 1),
+        "velocity_score": velocity,
     }
 
 
-async def scrape() -> list[dict[str, str]]:
-    token = os.getenv("APIFY_TOKEN", "").strip()
-    if not token:
-        raise RuntimeError("APIFY_TOKEN is required")
+async def _fetch_category(client: httpx.AsyncClient, category: str, queries: list[str]) -> list[dict[str, Any]]:
     payload = {
-        "searchTerms": SEARCH_TERMS,
-        "maxItems": 40,
+        "searchTerms": queries,
         "queryType": "Top",
+        "maxItems": MAX_ITEMS_PER_CATEGORY,
     }
-    logger.info("Apify actor_id=%s input_payload=%s", ACTOR_ID, payload)
-    async with httpx.AsyncClient(timeout=120.0, follow_redirects=True, headers={"User-Agent": "viral-x-video-aggregator/1.0"}) as client:
-        response = await client.post(
-            APIFY_ENDPOINT.format(actor_id=ACTOR_ID),
-            params={"token": token},
-            json=payload,
-        )
-        logger.info("Apify status=%s", response.status_code)
-        if response.is_error:
-            logger.error("Apify error_body=%s", response.text)
-        response.raise_for_status()
-        raw_items = response.json()
-        if not isinstance(raw_items, list):
-            logger.warning("Apify raw_item_count=0 raw_item_keys=[] response_type=%s", type(raw_items).__name__)
-            raw_items = []
-        else:
-            keys = sorted({key for item in raw_items if isinstance(item, dict) for key in item.keys()})
-            logger.info("Apify raw_item_count=%d raw_item_keys=%s", len(raw_items), keys)
-        normalized = []
-        for raw in raw_items:
-            if isinstance(raw, dict) and "noResults" not in raw:
-                author = raw.get("author") or raw.get("user") or {}
-                handle = author.get("userName") or author.get("username") or author.get("screen_name") if isinstance(author, dict) else str(author)
-                fetched_category = HANDLE_CATEGORIES.get(str(handle).lower(), classify_category(tweet_text(raw), "Human"))
-                item = normalize(raw, fetched_category)
-                if item:
-                    normalized.append(item)
-        results = [normalized]
-        logger.info("Apify normalized_video_count=%d", len(normalized))
-        if not normalized:
-            first_keys = sorted(raw_items[0].keys()) if raw_items and isinstance(raw_items[0], dict) else []
-            logger.warning("Apify first_raw_item_keys=%s", first_keys)
-    merged = {item["id"]: item for group in results for item in group}
-    existing = json.loads(OUTPUT_FILE.read_text()) if OUTPUT_FILE.exists() else []
-    for item in existing:
-        if isinstance(item, dict) and item.get("id") not in merged:
-            merged[item["id"]] = item
-    videos = sorted(merged.values(), key=lambda item: item.get("published", ""), reverse=True)[:150]
+    response = await client.post(
+        APIFY_ENDPOINT,
+        params={"token": APIFY_TOKEN, "timeout": 90},
+        json=payload,
+    )
+    response.raise_for_status()
+    raw_items = response.json()
+    if not isinstance(raw_items, list):
+        return []
+
+    seen_ids: set[str] = set()
+    cleaned: list[dict[str, Any]] = []
+    for item in raw_items:
+        if not isinstance(item, dict):
+            continue
+        normalized = _normalize_tweet(item, category)
+        if not normalized or normalized["id"] in seen_ids:
+            continue
+        seen_ids.add(normalized["id"])
+        cleaned.append(normalized)
+
+    cleaned.sort(key=lambda x: x["velocity_score"], reverse=True)
+    return cleaned
+
+
+async def refresh_all_videos() -> dict[str, Any]:
     DATA_DIR.mkdir(parents=True, exist_ok=True)
-    OUTPUT_FILE.write_text(json.dumps(videos, indent=2, ensure_ascii=False) + "\n")
-    return videos
+
+    if not APIFY_TOKEN:
+        return load_cached_videos()
+
+    existing = load_cached_videos()
+    existing_by_cat: dict[str, list[dict[str, Any]]] = existing.get("categories", {})
+    updated_categories: dict[str, list[dict[str, Any]]] = {}
+
+    async with httpx.AsyncClient(timeout=100.0) as client:
+        for category, queries in CATEGORY_QUERIES.items():
+            try:
+                fresh = await _fetch_category(client, category, queries)
+                if fresh:
+                    updated_categories[category] = fresh
+                else:
+                    updated_categories[category] = existing_by_cat.get(category, [])
+            except Exception as exc:
+                print(f"[scraper] Failed to fetch {category}: {exc}")
+                updated_categories[category] = existing_by_cat.get(category, [])
+
+    result = {
+        "updated_at": datetime.now(timezone.utc).isoformat(),
+        "categories": updated_categories,
+    }
+    VIDEOS_FILE.write_text(json.dumps(result, ensure_ascii=False, indent=2), encoding="utf-8")
+    return result
 
 
-if __name__ == "__main__":
-    asyncio.run(scrape())
+def load_cached_videos() -> dict[str, Any]:
+    if VIDEOS_FILE.exists():
+        try:
+            return json.loads(VIDEOS_FILE.read_text(encoding="utf-8"))
+        except Exception:
+            pass
+    return {
+        "updated_at": None,
+        "categories": {cat: [] for cat in CATEGORY_QUERIES},
+    }
